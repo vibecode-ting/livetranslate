@@ -75,6 +75,7 @@ def _run_self_test() -> int:
     import PyQt6  # noqa: F401
     import ctranslate2  # noqa: F401
     import faster_whisper  # noqa: F401
+    from faster_whisper import WhisperModel  # noqa: F401
     import httpx  # noqa: F401
     import numpy  # noqa: F401
     import pyaudiowpatch  # noqa: F401

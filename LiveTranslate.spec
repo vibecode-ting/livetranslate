@@ -15,10 +15,11 @@ hiddenimports = [
     "faster_whisper",
     "huggingface_hub",
     "tokenizers",
-    "av",
 ]
 
 excludes = [
+    "av",
+    "hf_xet",
     "onnxruntime",
     "PyQt6.QtNetwork",
     "PyQt6.QtOpenGL",
@@ -54,7 +55,7 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=["assets/rthook_slim.py"],
     excludes=excludes,
     noarchive=False,
 )

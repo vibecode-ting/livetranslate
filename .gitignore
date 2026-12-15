@@ -2,6 +2,8 @@
 data/
 build/
 dist/
+.pyi_build/
+.iso_test/
 __pycache__/
 *.pyc
 *.pyo

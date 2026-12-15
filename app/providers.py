@@ -26,6 +26,7 @@ from app.local_engine import (
     is_whisper_ready,
 )
 from app.models import (
+    RETIRED_GEMINI_MODELS,
     AppConfig,
     CustomConfig,
     GeminiConfig,
@@ -349,9 +350,9 @@ class GeminiProvider(BaseProvider):
     def _client(self) -> httpx.Client:
         return httpx.Client(timeout=30.0, transport=self._transport)
 
-    def _endpoint(self) -> str:
+    def _endpoint(self, model_override: str | None = None) -> str:
         base = (self.cfg.base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
-        model = (self.cfg.model or "gemini-2.5-flash").strip()
+        model = (model_override or self.cfg.model or "gemini-3.5-flash-lite").strip()
         if model.startswith("models/"):
             model = model[len("models/") :]
         return f"{base}/models/{model}:generateContent"
@@ -371,8 +372,97 @@ class GeminiProvider(BaseProvider):
             return ""
         content = candidates[0].get("content") or {}
         parts = content.get("parts") or []
-        texts = [str(p.get("text", "")) for p in parts if isinstance(p, dict) and p.get("text")]
+        texts = [
+            str(p.get("text", ""))
+            for p in parts
+            if isinstance(p, dict) and p.get("text") and not p.get("thought")
+        ]
         return "\n".join(texts).strip()
+
+    @staticmethod
+    def _extract_suggested_model(error_text: str, current_model: str) -> str:
+        cur = (current_model or "").strip().lower()
+        if cur.startswith("models/"):
+            cur = cur[len("models/") :]
+        for match in re.finditer(r"models/([A-Za-z0-9._-]+)", error_text or ""):
+            cand = match.group(1).strip().rstrip(".,;:!?")
+            if cand and cand.lower() != cur:
+                return cand
+        return ""
+
+    def list_models(self) -> list[str]:
+        """Query Gemini /models endpoint and return usable generateContent model IDs."""
+        if not self.cfg.api_key.strip():
+            raise RuntimeError("Gemini API key is not configured.")
+        base = (self.cfg.base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        url = f"{base}/models?pageSize=100"
+        with self._client() as client:
+            resp = client.get(url, headers=self._headers())
+            if resp.status_code >= 400:
+                raise RuntimeError(_format_http_error(resp))
+            payload = resp.json()
+
+        raw_models = payload.get("models") or []
+        skip_substrings = ("embedding", "imagen", "veo", "aqa", "tts")
+        usable: list[str] = []
+        for item in raw_models:
+            if not isinstance(item, dict):
+                continue
+            methods = item.get("supportedGenerationMethods")
+            if isinstance(methods, list) and "generateContent" not in methods:
+                continue
+            name = str(item.get("name") or "").strip()
+            if name.startswith("models/"):
+                name = name[len("models/") :]
+            if not name:
+                continue
+            low = name.lower()
+            if low in RETIRED_GEMINI_MODELS or any(s in low for s in skip_substrings):
+                continue
+            usable.append(name)
+
+        def _sort_key(m: str) -> tuple[int, str]:
+            low = m.lower()
+            if low == "gemini-3.5-flash-lite":
+                return (0, low)
+            if low == "gemini-3.5-flash":
+                return (1, low)
+            if "flash" in low:
+                return (2, low)
+            return (3, low)
+
+        return sorted(dict.fromkeys(usable), key=_sort_key)
+
+    def _post_with_404_fallback(self, client: httpx.Client, body: dict[str, Any]) -> httpx.Response:
+        active_model = (self.cfg.model or "gemini-3.5-flash-lite").strip()
+        if active_model.startswith("models/"):
+            active_model = active_model[len("models/") :]
+        headers = self._headers()
+        resp = client.post(self._endpoint(active_model), headers=headers, json=body)
+
+        if resp.status_code == 400 and "thinking" in resp.text.lower():
+            gen_cfg = body.get("generationConfig")
+            if isinstance(gen_cfg, dict) and "thinkingConfig" in gen_cfg:
+                gen_cfg.pop("thinkingConfig", None)
+                resp = client.post(self._endpoint(active_model), headers=headers, json=body)
+
+        if resp.status_code == 404:
+            suggested = self._extract_suggested_model(resp.text, active_model)
+            if not suggested:
+                try:
+                    available = self.list_models()
+                    if available:
+                        suggested = available[0]
+                except Exception:
+                    suggested = ""
+            if suggested and suggested.lower() != active_model.lower():
+                self.cfg.model = suggested
+                gen_cfg = body.get("generationConfig")
+                if isinstance(gen_cfg, dict) and "2.5-flash" not in suggested.lower():
+                    gen_cfg.pop("thinkingConfig", None)
+                resp = client.post(self._endpoint(suggested), headers=headers, json=body)
+
+        return resp
 
     def _call_generate(self, parts: list[dict[str, Any]]) -> tuple[dict[str, Any], int]:
         if not self.cfg.api_key.strip():
@@ -390,13 +480,8 @@ class GeminiProvider(BaseProvider):
             "contents": [{"parts": parts}],
             "generationConfig": gen_cfg,
         }
-        url = self._endpoint()
-        headers = self._headers()
         with self._client() as client:
-            resp = client.post(url, headers=headers, json=body)
-            if resp.status_code == 400 and "thinking" in resp.text.lower() and "thinkingConfig" in gen_cfg:
-                gen_cfg.pop("thinkingConfig", None)
-                resp = client.post(url, headers=headers, json=body)
+            resp = self._post_with_404_fallback(client, body)
             if resp.status_code >= 400:
                 raise RuntimeError(_format_http_error(resp))
             raw_json = resp.json()
@@ -494,7 +579,7 @@ class GeminiProvider(BaseProvider):
         }
         try:
             with self._client() as client:
-                resp = client.post(self._endpoint(), headers=self._headers(), json=body)
+                resp = self._post_with_404_fallback(client, body)
             latency_ms = int((time.perf_counter() - t0) * 1000)
             if resp.status_code >= 400:
                 return False, _format_http_error(resp), latency_ms

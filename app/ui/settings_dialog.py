@@ -65,6 +65,23 @@ class ConnectionTestWorker(QThread):
             self.finished_result.emit(self._tag, False, str(exc), 0)
 
 
+class GeminiModelsWorker(QThread):
+    """Fetches available Gemini models in a background thread."""
+
+    finished_models = pyqtSignal(list, str)
+
+    def __init__(self, cfg: GeminiConfig, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._cfg = cfg
+
+    def run(self) -> None:
+        try:
+            models = GeminiProvider(self._cfg).list_models()
+            self.finished_models.emit(models, "")
+        except Exception as exc:
+            self.finished_models.emit([], str(exc))
+
+
 class SettingsDialog(QDialog):
     """Clean 3-tab settings dialog with high-contrast light styling."""
 
@@ -82,6 +99,7 @@ class SettingsDialog(QDialog):
 
         self._config = deepcopy(config)
         self._test_worker: ConnectionTestWorker | None = None
+        self._models_worker: GeminiModelsWorker | None = None
         self._skip_device_scan = skip_device_scan
 
         root = QVBoxLayout(self)
@@ -238,15 +256,29 @@ class SettingsDialog(QDialog):
 
         form = QFormLayout()
         form.setSpacing(10)
-        key_row, self._gem_key = self._make_key_row("AIza...")
+        key_row, self._gem_key = self._make_key_row("Enter AI Studio API key...")
         form.addRow("API Key:", key_row)
 
+        model_row = QHBoxLayout()
+        model_row.setSpacing(6)
         self._gem_model = QComboBox()
         self._gem_model.setEditable(True)
         self._gem_model.addItems(
-            ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.5-pro"]
+            [
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash",
+                "gemini-3.8-flash",
+                "gemini-4-hydrogen",
+                "gemini-4-carbon",
+            ]
         )
-        form.addRow("Model:", self._gem_model)
+        self._gem_fetch_btn = QPushButton("↻")
+        self._gem_fetch_btn.setFixedWidth(40)
+        self._gem_fetch_btn.setToolTip("Fetch available models using API key")
+        self._gem_fetch_btn.clicked.connect(self._fetch_gemini_models)
+        model_row.addWidget(self._gem_model, 1)
+        model_row.addWidget(self._gem_fetch_btn)
+        form.addRow("Model:", model_row)
 
         self._gem_base_url = QLineEdit()
         self._gem_base_url.setPlaceholderText("https://generativelanguage.googleapis.com/v1beta")
@@ -563,8 +595,43 @@ class SettingsDialog(QDialog):
         return GeminiConfig(
             api_key=self._gem_key.text().strip(),
             base_url=self._gem_base_url.text().strip() or "https://generativelanguage.googleapis.com/v1beta",
-            model=self._gem_model.currentText().strip() or "gemini-2.5-flash",
+            model=self._gem_model.currentText().strip() or "gemini-3.5-flash-lite",
         )
+
+    def _fetch_gemini_models(self) -> None:
+        if self._models_worker and self._models_worker.isRunning():
+            return
+        cfg = self._collect_gemini()
+        if not cfg.api_key.strip():
+            self._gem_test_lbl.setStyleSheet("color: #dc2626; font-weight: 600;")
+            self._gem_test_lbl.setText("✗ Enter your Gemini API key first.")
+            return
+        self._gem_fetch_btn.setEnabled(False)
+        self._gem_test_lbl.setStyleSheet("color: #475569;")
+        self._gem_test_lbl.setText("Fetching models...")
+        self._models_worker = GeminiModelsWorker(cfg, self)
+        self._models_worker.finished_models.connect(self._on_gemini_models_fetched)
+        self._models_worker.start()
+
+    def _on_gemini_models_fetched(self, models: list[str], err: str) -> None:
+        self._gem_fetch_btn.setEnabled(True)
+        if err:
+            self._gem_test_lbl.setStyleSheet("color: #dc2626; font-weight: 600;")
+            self._gem_test_lbl.setText(f"✗ {err}")
+            return
+        if not models:
+            self._gem_test_lbl.setStyleSheet("color: #b45309; font-weight: 600;")
+            self._gem_test_lbl.setText("No generateContent models returned.")
+            return
+        cur = self._gem_model.currentText().strip()
+        self._gem_model.clear()
+        self._gem_model.addItems(models)
+        if cur in models:
+            self._gem_model.setCurrentText(cur)
+        else:
+            self._gem_model.setCurrentText(models[0])
+        self._gem_test_lbl.setStyleSheet("color: #16a34a; font-weight: 700;")
+        self._gem_test_lbl.setText(f"✓ Loaded {len(models)} models")
 
     def _collect_openai(self) -> OpenAIConfig:
         return OpenAIConfig(
@@ -635,6 +702,10 @@ class SettingsDialog(QDialog):
         }
         btn, lbl = btn_map[tag]
         btn.setEnabled(True)
+        if ok and tag == "gemini" and self._test_worker and isinstance(self._test_worker._provider, GeminiProvider):
+            resolved_model = self._test_worker._provider.cfg.model
+            if resolved_model and self._gem_model.currentText().strip() != resolved_model:
+                self._gem_model.setCurrentText(resolved_model)
         if ok:
             lbl.setStyleSheet("color: #16a34a; font-weight: 700;")
             lbl.setText(f"✓ {msg} ({latency_ms} ms)")
@@ -677,4 +748,6 @@ class SettingsDialog(QDialog):
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._test_worker and self._test_worker.isRunning():
             self._test_worker.wait(1000)
+        if self._models_worker and self._models_worker.isRunning():
+            self._models_worker.wait(1000)
         super().closeEvent(event)

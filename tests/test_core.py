@@ -217,6 +217,9 @@ class LanguagesAndI18nTests(unittest.TestCase):
             self.assertEqual(loaded.active_provider, "local")
             self.assertEqual(loaded.local.cpu_threads, 6)
             self.assertEqual(loaded.style.font_size, 22)
+            # Retired gemini-2.5-flash automatically migrates to gemini-3.5-flash-lite
+            self.assertEqual(loaded.gemini.model, "gemini-3.5-flash-lite")
+            self.assertEqual(GeminiConfig().model, "gemini-3.5-flash-lite")
             self.assertEqual(loaded.effective_target_languages(), ["မြန်မာ (Burmese)", "简体中文"])
 
         entries = [
@@ -295,6 +298,92 @@ class ProvidersMockTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(res.translations["မြန်မာ (Burmese)"], "မင်္ဂလာပါ၊ နေကောင်းလား။")
         self.assertEqual(res.translations["简体中文"], "你好，你最近怎么样？")
+
+    def test_gemini_404_auto_fallback_thought_filter_and_list_models(self) -> None:
+        seen_urls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_urls.append(str(request.url))
+            if request.method == "GET" and "/models" in request.url.path:
+                return httpx.Response(
+                    200,
+                    json={
+                        "models": [
+                            {
+                                "name": "models/gemini-2.5-flash",
+                                "supportedGenerationMethods": ["generateContent"],
+                            },
+                            {
+                                "name": "models/gemini-4-hydrogen",
+                                "supportedGenerationMethods": ["generateContent"],
+                            },
+                            {
+                                "name": "models/gemini-3.5-flash-lite",
+                                "supportedGenerationMethods": ["generateContent"],
+                            },
+                            {
+                                "name": "models/text-embedding-004",
+                                "supportedGenerationMethods": ["embedContent"],
+                            },
+                        ]
+                    },
+                )
+            if "gemini-2.5-flash" in request.url.path:
+                return httpx.Response(
+                    404,
+                    json={
+                        "error": {
+                            "message": "This model models/gemini-2.5-flash is no longer available. Please update your code to use models/gemini-3.5-flash-lite."
+                        }
+                    },
+                )
+            inner = {
+                "no_speech": False,
+                "detected_language_code": "zh",
+                "detected_language_name": "Simplified Chinese",
+                "original_text": "你好",
+                "translations": {"မြန်မာ (Burmese)": "မင်္ဂလာပါ", "简体中文": "你好"},
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"thought": True, "text": '{"ignore": true}'},
+                                    {"text": json.dumps(inner)},
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+
+        provider = GeminiProvider(
+            GeminiConfig(api_key="test-key", model="gemini-2.5-flash"),
+            transport=httpx.MockTransport(handler),
+        )
+        models = provider.list_models()
+        self.assertEqual(models, ["gemini-3.5-flash-lite", "gemini-4-hydrogen"])
+
+        ok, msg, _ = provider.test_connection()
+        self.assertTrue(ok)
+        self.assertIn("gemini-3.5-flash-lite", msg)
+        self.assertEqual(provider.cfg.model, "gemini-3.5-flash-lite")
+
+        # Subsequent call with thought part filters out thought JSON
+        res = provider.transcribe_and_translate(
+            wav_bytes=self.wav,
+            target_languages=["မြန်မာ (Burmese)", "简体中文"],
+            hint_languages=[],
+            vocabulary=[],
+            recent_context=[],
+            duration_sec=0.3,
+            two_way_pair=("မြန်မာ (Burmese)", "简体中文"),
+        )
+        self.assertEqual(res.translations["မြန်မာ (Burmese)"], "မင်္ဂလာပါ")
+        self.assertEqual(res.translations["简体中文"], "你好")
 
     def test_openai_provider_two_way_chinese_to_burmese(self) -> None:
         seen_paths: list[str] = []

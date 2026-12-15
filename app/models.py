@@ -42,18 +42,34 @@ class LocalModelConfig:
         )
 
 
+RETIRED_GEMINI_MODELS: set[str] = {
+    "gemini-1.5-flash",
+    "gemini-1.5-pro",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-pro",
+}
+
+
 @dataclass
 class GeminiConfig:
     """Configuration for Google AI Studio Gemini API."""
 
     api_key: str = ""
     base_url: str = "https://generativelanguage.googleapis.com/v1beta"
-    model: str = "gemini-2.5-flash"
+    model: str = "gemini-3.5-flash-lite"
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> GeminiConfig:
         if not isinstance(data, dict):
             return cls()
+        raw_model = str(data.get("model", "gemini-3.5-flash-lite")).strip()
+        if raw_model.startswith("models/"):
+            raw_model = raw_model[len("models/") :]
+        if not raw_model or raw_model.lower() in RETIRED_GEMINI_MODELS:
+            raw_model = "gemini-3.5-flash-lite"
         return cls(
             api_key=str(data.get("api_key", "")),
             base_url=str(
@@ -62,7 +78,7 @@ class GeminiConfig:
                     "https://generativelanguage.googleapis.com/v1beta",
                 )
             ),
-            model=str(data.get("model", "gemini-2.5-flash")),
+            model=raw_model,
         )
 
 
